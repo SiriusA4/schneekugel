@@ -33,6 +33,11 @@
   Fallback without WebGL2: Canvas2D fillText.
   Energy: 30 fps cap, DPR cap 2, no glow, rAF stops while the page is hidden.
 
+  Audio: original Web Audio synthesis timed to the 24 s loop. The original
+  recording is not embedded or copied, and its melody is not replayed (copyright).
+  iOS: AudioContext starts on the first tap; until then the page stays silent.
+  Tap also restarts the loop (picture and sound). Hidden tabs suspend audio.
+
   URL parameters (all optional):
     cols=80    target columns (portrait phones ~70-90)      fps=30    frame cap
     dpr=2      max device-pixel ratio                        hud=0     hide the HUD
@@ -192,7 +197,7 @@ class Scene {
 let W = 0, H = 0, cw = 0, ch = 0, cols = 0, rows = 0, offX = 0, offY = 0, DPR = 1;
 let grid, gridU8, zb, scene, S, SX, CX, CY, rowsB, rowsT;
 let stars, floorP, outflakes, flakes, staticPts, glassPts;
-let hintText = 'tippen = neu starten';
+let hintText = 'Ton an: tippen';
 
 const BASE_PROF = [[-0.84, 0.58], [-0.88, 0.66], [-0.93, 0.70], [-1.00, 0.69], [-1.04, 0.71], [-1.17, 0.74], [-1.28, 0.78], [-1.34, 0.76]];
 function baseRadius(y) {
@@ -538,12 +543,331 @@ function present() {
 }
 function draw(t) { frame(t); present(); }
 
+
+// ---------------------------------------------------------------- audio (original synthesis, 24 s loop)
+const AUDIO = { unlocked: false, ctx: null, buf: null, src: null, gain: null, t0: 0, T0: 0, building: null };
+function audioTime() {
+  if (!AUDIO.ctx || !AUDIO.src) return null;
+  return mod(AUDIO.T0 + (AUDIO.ctx.currentTime - AUDIO.t0) * CFG.speed, LOOP);
+}
+function makeNoiseBuf(ctx, seconds) {
+  const n = Math.floor(ctx.sampleRate * seconds);
+  const b = ctx.createBuffer(2, n, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = b.getChannelData(c);
+    let r = 1 + c * 17;
+    for (let i = 0; i < n; i++) { r = r * 16807 % 2147483647; d[i] = (r / 2147483647) * 2 - 1; }
+  }
+  return b;
+}
+function softWave(ctx) {
+  const N = 20, real = new Float32Array(N), imag = new Float32Array(N);
+  for (let i = 1; i < N; i++) imag[i] = (1 / i) * Math.exp(-i * 0.28);
+  return ctx.createPeriodicWave(real, imag);
+}
+function connectPan(ctx, dest, pan) {
+  if (ctx.createStereoPanner) { const p = ctx.createStereoPanner(); p.pan.value = pan; p.connect(dest); return p; }
+  return dest;
+}
+function startNoise(ctx, buf, dest, t, dur) {
+  const s = ctx.createBufferSource(); s.buffer = buf; s.loop = true; s.connect(dest); s.start(t); s.stop(t + dur);
+  return s;
+}
+function envGain(ctx, dest, t, a, h, r, peak) {
+  const g = ctx.createGain();
+  const t0 = Math.max(0, t);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t0 + Math.max(a, 0.008));
+  const tHold = t0 + a + h;
+  g.gain.setValueAtTime(Math.max(peak, 0.0002), Math.max(tHold, t0 + 0.01));
+  g.gain.exponentialRampToValueAtTime(0.0001, tHold + Math.max(r, 0.02));
+  g.connect(dest);
+  return g;
+}
+function tone(ctx, dest, t, freq, dur, type, peak, attack, pan) {
+  const out = connectPan(ctx, dest, pan || 0);
+  const g = envGain(ctx, out, t, attack == null ? 0.02 : attack, Math.max(0, dur * 0.15), dur, peak);
+  const o = ctx.createOscillator();
+  if (type && typeof type !== 'string') { o.setPeriodicWave(type); } else o.type = type || 'sine';
+  o.frequency.setValueAtTime(freq, Math.max(0, t));
+  o.connect(g); o.start(Math.max(0, t)); o.stop(Math.max(0, t) + dur + 0.05);
+  return o;
+}
+function bell(ctx, dest, t, freq, dur, peak, pan) {
+  const out = connectPan(ctx, dest, pan || 0);
+  const g = envGain(ctx, out, t, 0.006, 0.03, dur, peak);
+  const partials = [1, 2.003, 2.76, 4.07, 5.43];
+  const amps =    [1, 0.45,  0.28, 0.16, 0.08];
+  for (let i = 0; i < partials.length; i++) {
+    const o = ctx.createOscillator(); o.type = 'sine';
+    o.frequency.value = freq * partials[i];
+    const gi = ctx.createGain(); gi.gain.value = amps[i];
+    o.connect(gi); gi.connect(g);
+    o.start(Math.max(0, t)); o.stop(Math.max(0, t) + dur + 0.05);
+  }
+}
+function bassHit(ctx, dest, t, freq, peak, dur) {
+  const g = envGain(ctx, dest, t, 0.01, 0.04, dur || 0.9, peak);
+  const o = ctx.createOscillator(); o.type = 'sine';
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(freq * 0.62, t + (dur || 0.9));
+  o.connect(g); o.start(t); o.stop(t + (dur || 0.9) + 0.05);
+  // short click
+  const cg = envGain(ctx, dest, t, 0.002, 0.005, 0.04, peak * 0.25);
+  const c = ctx.createOscillator(); c.type = 'triangle'; c.frequency.value = freq * 3;
+  c.connect(cg); c.start(t); c.stop(t + 0.08);
+}
+function scheduleScore(ctx) {
+  const sr = ctx.sampleRate, noise = makeNoiseBuf(ctx, 3.0), wave = softWave(ctx);
+  const master = ctx.createGain(); master.gain.value = 0.90; master.connect(ctx.destination);
+  // bus: music slightly darker than sparkle
+  const music = ctx.createBiquadFilter(); music.type = 'lowpass'; music.frequency.value = 4200; music.Q.value = 0.5; music.connect(master);
+  const air = ctx.createGain(); air.gain.value = 1; air.connect(master);
+
+  // ---- wind / snow air (high, stereo, throughout, fades with the picture)
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 2800; bp.Q.value = 0.7;
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 600;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 0);
+    g.gain.exponentialRampToValueAtTime(0.06, 0.5);
+    g.gain.setValueAtTime(0.07, 10.0);
+    g.gain.linearRampToValueAtTime(0.09, 13.5);           // a little more air after the shake
+    g.gain.setValueAtTime(0.07, 19.5);
+    g.gain.exponentialRampToValueAtTime(0.0001, 22.6);
+    startNoise(ctx, noise, hp, 0, 23);
+    hp.connect(bp); bp.connect(g); g.connect(air);
+    // slow amplitude wander
+    const lfo = ctx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 0.13;
+    const lfg = ctx.createGain(); lfg.gain.value = 0.012;
+    lfo.connect(lfg); lfg.connect(g.gain); lfo.start(0); lfo.stop(23);
+  }
+
+  // ---- warm pad (C# minor / G# drone — original, not the source melody)
+  // voices: G#2, C#3, E3, G#3, C#4, D#4, slowly breathing
+  const padNotes = [103.83, 138.59, 164.81, 207.65, 277.18, 311.13];
+  const padAmps  = [0.09,   0.11,   0.12,   0.10,   0.07,   0.055];
+  const padPans  = [-0.25,  0.15,  -0.4,    0.35,   0.2,   -0.1];
+  padNotes.forEach((f, i) => {
+    const out = connectPan(ctx, music, padPans[i]);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 0);
+    g.gain.exponentialRampToValueAtTime(padAmps[i], 1.2);
+    g.gain.setValueAtTime(padAmps[i] * 0.85, 9.8);
+    g.gain.linearRampToValueAtTime(padAmps[i] * 1.15, 11.0);  // lift when the lights go on
+    g.gain.setValueAtTime(padAmps[i] * 1.05, 19.4);
+    g.gain.exponentialRampToValueAtTime(0.0001, 20.05);       // hard-ish stop like the source structure
+    g.connect(out);
+    const o1 = ctx.createOscillator(); o1.setPeriodicWave(wave); o1.frequency.value = f;
+    const o2 = ctx.createOscillator(); o2.setPeriodicWave(wave); o2.frequency.value = f * 1.0035;
+    o1.connect(g); o2.connect(g);
+    const lfo = ctx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 0.15 + i * 0.04;
+    const lfg = ctx.createGain(); lfg.gain.value = f * 0.003; // ~5 cents of slow chorus
+    lfo.connect(lfg); lfg.connect(o1.frequency);
+    lfo.start(0); lfo.stop(20.2);
+    o1.start(0); o1.stop(20.2); o2.start(0); o2.stop(20.2);
+  });
+  // sub under the pad
+  {
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 0);
+    g.gain.exponentialRampToValueAtTime(0.055, 1.3);
+    g.gain.setValueAtTime(0.05, 19.4);
+    g.gain.exponentialRampToValueAtTime(0.0001, 20.05);
+    g.connect(music);
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 51.91; // G#1
+    o.connect(g); o.start(0); o.stop(20.2);
+  }
+  // mid choir: long original tones that wander slowly (not the source melody)
+  const choir = [[0.4, 4.2, 207.65, 0.07], [3.6, 7.2, 246.94, 0.06], [6.6, 10.3, 207.65, 0.06],
+                 [10.2, 14.0, 277.18, 0.08], [13.6, 17.2, 233.08, 0.06], [16.6, 20.0, 207.65, 0.07]];
+  choir.forEach(([t0, t1, f, pk], i) => {
+    const dur = t1 - t0;
+    const out = connectPan(ctx, music, i % 2 ? 0.28 : -0.28);
+    const g = envGain(ctx, out, t0, 0.6, dur * 0.45, dur * 0.4, pk);
+    const o1 = ctx.createOscillator(); o1.setPeriodicWave(wave); o1.frequency.value = f;
+    const o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 2.003;
+    const g2 = ctx.createGain(); g2.gain.value = 0.25;
+    o1.connect(g); o2.connect(g2); g2.connect(g);
+    o1.start(t0); o1.stop(t1 + 0.05); o2.start(t0); o2.stop(t1 + 0.05);
+  });
+
+  // ---- structural bass accents (synced to the picture, not a metronome)
+  bassHit(ctx, music, 1.05, 65.4, 0.22, 1.1);     // wooden base rises
+  bassHit(ctx, music, 3.15, 55.0, 0.12, 0.7);     // glass almost closed
+  bassHit(ctx, music, 4.25, 61.7, 0.14, 0.8);     // first logs
+  bassHit(ctx, music, 10.20, 69.3, 0.20, 1.0);    // lights on
+  bassHit(ctx, music, 12.05, 51.9, 0.22, 0.9);    // shake starts
+  bassHit(ctx, music, 12.52, 49.0, 0.28, 1.2);    // shake peak (matches the source swell ~12.5 s)
+
+  // ---- opening sparkle / falling rim (0.2–1.6)
+  [0.22, 0.55, 0.88, 1.35].forEach((t, i) => bell(ctx, air, t, [830, 622, 932, 740][i], 1.4, 0.11 - i * 0.015, -0.3 + i * 0.2));
+
+  // ---- golden helix: rising air + a short original arpeggio (1.4–3.6)
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.2;
+    bp.frequency.setValueAtTime(600, 1.4);
+    bp.frequency.exponentialRampToValueAtTime(2600, 3.4);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 1.4);
+    g.gain.exponentialRampToValueAtTime(0.07, 2.2);
+    g.gain.exponentialRampToValueAtTime(0.0001, 3.7);
+    startNoise(ctx, noise, bp, 1.4, 2.4); bp.connect(g); g.connect(air);
+  }
+  // rising fifths, original figure
+  const helix = [[1.55, 207.7], [1.85, 277.2], [2.15, 311.1], [2.50, 415.3], [2.85, 554.4], [3.20, 830.6]];
+  helix.forEach(([t, f], i) => bell(ctx, air, t, f, 1.1, 0.09, -0.35 + i * 0.12));
+  // sparkle burst at the top of the helix (~2.6–3.4, same window as the visual flare)
+  [2.65, 2.85, 3.05, 3.22].forEach((t, i) => bell(ctx, air, t, [1244, 1661, 1864, 2217][i], 0.7, 0.08, (i % 2 ? 0.4 : -0.4)));
+
+  // ---- glass forms (3.0–3.8): crystalline cluster
+  [3.05, 3.22, 3.38, 3.55, 3.72].forEach((t, i) => bell(ctx, air, t, [1975, 2489, 3135, 1760, 2793][i], 1.6, 0.1, -0.45 + i * 0.2));
+
+  // ---- soft ticks as the cabin stacks (4.2–7.0, log by log, ~0.3 s)
+  for (let k = 0; k < 9; k++) {
+    const t = 4.25 + k * 0.30;
+    tone(ctx, music, t, 140 + k * 6, 0.18, 'triangle', 0.04, 0.005, k % 2 ? 0.2 : -0.2);
+  }
+  // roof, chimney, trees, snowman — light bells
+  bell(ctx, air, 7.05, 698.5, 1.2, 0.08, -0.15);
+  bell(ctx, air, 8.05, 784.0, 0.9, 0.07, 0.2);
+  bell(ctx, air, 8.55, 523.3, 1.1, 0.07, -0.35);
+  bell(ctx, air, 8.95, 659.3, 1.0, 0.07, 0.35);
+  bell(ctx, air, 9.50, 440.0, 1.3, 0.09, -0.1);
+
+  // ---- LIGHTS ON (10.2): bright major-ish cluster over the C# drone (E, G#, C#)
+  [10.20, 10.26, 10.34].forEach((t, i) => bell(ctx, air, t, [830.6, 1038.0, 1244.5][i], 2.2, 0.16, -0.3 + i * 0.3));
+  tone(ctx, music, 10.20, 207.65, 2.4, 'triangle', 0.08, 0.02, 0);
+
+  // ---- rotation swirl (10.6–18.6): slow filter on a quiet noise band, plus sparse high ticks
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 2.0;
+    bp.frequency.setValueAtTime(900, 10.6);
+    const lfo = ctx.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 0.22;
+    const lfg = ctx.createGain(); lfg.gain.value = 500;
+    lfo.connect(lfg); lfg.connect(bp.frequency);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 10.6);
+    g.gain.exponentialRampToValueAtTime(0.035, 11.4);
+    g.gain.setValueAtTime(0.03, 18.0);
+    g.gain.exponentialRampToValueAtTime(0.0001, 19.6);
+    startNoise(ctx, noise, bp, 10.6, 9.2); bp.connect(g); g.connect(air);
+    lfo.start(10.6); lfo.stop(19.8);
+  }
+
+  // ---- SHAKE (12.0–13.6): rattle at the same 4.45 Hz as the visual shake, plus glass clinks
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1800; bp.Q.value = 0.8;
+    const g = ctx.createGain();
+    // follow shake = sin(a*28)*exp(-a*2.5) in amplitude (absolute)
+    const step = 0.02;
+    g.gain.setValueAtTime(0.0001, 12.0);
+    for (let a = 0; a <= 1.6 + 1e-9; a += step) {
+      const sh = Math.abs(Math.sin(a * 28) * Math.exp(-a * 2.5) * 1.6);
+      g.gain.linearRampToValueAtTime(0.0001 + sh * 0.18, 12.0 + a);
+    }
+    g.gain.exponentialRampToValueAtTime(0.0001, 13.7);
+    startNoise(ctx, noise, bp, 12.0, 1.7); bp.connect(g); g.connect(air);
+  }
+  // a few clinks at shake extrema
+  [12.11, 12.22, 12.34, 12.45, 12.56, 12.80, 13.05].forEach((t, i) => {
+    bell(ctx, air, t, 1400 + (i * 173) % 900, 0.35, 0.07 - i * 0.006, i % 2 ? 0.5 : -0.5);
+  });
+
+  // ---- snow on the roof (13–17.5): sparse high sparkles
+  for (let k = 0; k < 14; k++) {
+    const t = 13.1 + k * 0.31 + ((k * 37) % 7) * 0.02;
+    if (t > 17.4) break;
+    bell(ctx, air, t, 1600 + ((k * 97) % 14) * 80, 0.5, 0.035, (k % 2 ? 0.45 : -0.45));
+  }
+
+  // ---- "L E T  I T  S N O W" letter chimes, same 0.22 s grid as the picture
+  // nine letters at character indices 0,2,4, 8,10, 14,16,18,20 — original descending-arch motif, not the song
+  const letterIdx = [0, 2, 4, 8, 10, 14, 16, 18, 20];
+  const letterHz  = [622.3, 830.6, 740.0, 554.4, 659.3, 830.6, 987.8, 740.0, 1108.7];
+  letterIdx.forEach((k, i) => bell(ctx, air, 14.2 + k * 0.22, letterHz[i], 1.5, 0.13, -0.4 + (i / 8) * 0.8));
+
+  // ---- end: brief gap (~20.0–20.3, as in the source), then an original low cadence (not the source sting)
+  // visual fade is 21.0–23.4; keep the cadence shorter and then go silent so the 24 s loop is clean
+  bassHit(ctx, music, 20.35, 43.65, 0.38, 1.6);          // F#1, not the source's A2
+  [20.35, 20.42, 20.52].forEach((t, i) => {
+    tone(ctx, music, t, [103.83, 155.56, 207.65][i], 1.8, 'sine', [0.28, 0.16, 0.1][i], 0.02, -0.2 + i * 0.2);
+  });
+  bell(ctx, air, 20.40, 415.3, 2.0, 0.1, 0.0);
+  bell(ctx, air, 20.55, 622.3, 1.6, 0.07, 0.25);
+}
+
+function audioBufferToWav(buf) {
+  const nCh = buf.numberOfChannels, sr = buf.sampleRate, n = buf.length, dataLen = n * nCh * 2;
+  const out = new ArrayBuffer(44 + dataLen), v = new DataView(out);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); v.setUint32(4, 36 + dataLen, true); wstr(8, 'WAVE'); wstr(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nCh, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * nCh * 2, true); v.setUint16(32, nCh * 2, true); v.setUint16(34, 16, true);
+  wstr(36, 'data'); v.setUint32(40, dataLen, true);
+  const chs = []; for (let c = 0; c < nCh; c++) chs.push(buf.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < n; i++) for (let c = 0; c < nCh; c++) {
+    let x = chs[c][i]; if (x > 1) x = 1; if (x < -1) x = -1;
+    v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7FFF, true); o += 2;
+  }
+  return out;
+}
+function wavToBase64(ab) {
+  const u = new Uint8Array(ab); let s = '', STEP = 0x8000;
+  for (let i = 0; i < u.length; i += STEP) s += String.fromCharCode.apply(null, u.subarray(i, Math.min(i + STEP, u.length)));
+  return btoa(s);
+}
+function renderScore(duration, sr) {
+  duration = duration == null ? LOOP : duration; sr = sr || 44100;
+  const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const off = new Off(2, Math.ceil(duration * sr), sr);
+  scheduleScore(off);
+  return off.startRendering();
+}
+function getScore() {
+  if (AUDIO.buf) return Promise.resolve(AUDIO.buf);
+  if (!AUDIO.building) AUDIO.building = renderScore().then(b => { AUDIO.buf = b; AUDIO.building = null; return b; });
+  return AUDIO.building;
+}
+function stopAudioSrc() { if (AUDIO.src) { try { AUDIO.src.stop(); } catch (e) {} AUDIO.src = null; } }
+function playFrom(T) {
+  if (!AUDIO.unlocked || !AUDIO.ctx || !AUDIO.buf) return;
+  stopAudioSrc();
+  const src = AUDIO.ctx.createBufferSource();
+  src.buffer = AUDIO.buf; src.loop = true; src.loopStart = 0; src.loopEnd = LOOP;
+  src.playbackRate.value = CFG.speed;
+  src.connect(AUDIO.gain);
+  const off = mod(T, LOOP);
+  src.start(0, off);
+  AUDIO.src = src; AUDIO.t0 = AUDIO.ctx.currentTime; AUDIO.T0 = off;
+}
+function kickAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AUDIO.ctx) AUDIO.ctx = new AC();
+  const p = AUDIO.ctx.resume(); // must be called inside the user gesture
+  const go = () => {
+    AUDIO.unlocked = true;
+    hintText = 'tippen = neu starten';
+    if (!AUDIO.gain) { AUDIO.gain = AUDIO.ctx.createGain(); AUDIO.gain.connect(AUDIO.ctx.destination); }
+    getScore().then(() => playFrom(0));
+  };
+  if (AUDIO.ctx.state === 'running') go(); else p.then(go);
+}
+window.AUDIO_STATE = function () { return { unlocked: AUDIO.unlocked, ctx: AUDIO.ctx ? AUDIO.ctx.state : null, hasBuf: !!AUDIO.buf, hasSrc: !!AUDIO.src }; };
+window.renderAudioWav = async function () {
+  if (!AUDIO.buf) AUDIO.buf = await renderScore();
+  return wavToBase64(audioBufferToWav(AUDIO.buf));
+};
+
 // ---------------------------------------------------------------- runtime
 initGL();
 window.LOOP_SECONDS = LOOP;
 window.RENDER_MODE = gl ? 'webgl2' : 'canvas2d';
 function start() {
   resize();
+  // Pre-render the 24 s audio buffer without touching the speakers (no gesture needed).
+  getScore().catch(() => {});
   if (RENDER) { window.renderAt = t => { draw(mod(t, LOOP)); if (gl) gl.finish(); return true; }; window.timeFrame = t => { const s = performance.now(); frame(t); return performance.now() - s; };
                 window.GRID_INFO = () => ({ cols, rows, cw, ch, W, H, pts: scene.n, mode: window.RENDER_MODE, rowsT, rowsB }); window.READY = true; return; }
   let raf = 0, last = -1e9, prev = 0, T = mod(CFG.t0, LOOP);
@@ -551,16 +875,29 @@ function start() {
   const tick = now => {
     raf = requestAnimationFrame(tick);
     if (now - last < minDt) return;
-    const dt = Math.min(0.25, Math.max(0, (now - (prev || now)) / 1000));
-    prev = now; last = now; T = mod(T + dt * CFG.speed, LOOP);
+    last = now;
+    const at = (AUDIO.unlocked && AUDIO.ctx && AUDIO.ctx.state === 'running') ? audioTime() : null;
+    if (at != null) { T = at; prev = now; }
+    else {
+      const dt = Math.min(0.25, Math.max(0, (now - (prev || now)) / 1000));
+      prev = now; T = mod(T + dt * CFG.speed, LOOP);
+    }
     draw(T);
   };
   const run = () => { if (!raf) { prev = 0; raf = requestAnimationFrame(tick); } };
   run();
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { cancelAnimationFrame(raf); raf = 0; } else run(); });
-  addEventListener('pagehide', () => { cancelAnimationFrame(raf); raf = 0; });
-  addEventListener('pageshow', run);
-  cv.addEventListener('pointerdown', () => { T = 0; });          // tap = start over from the empty base
+  const onHide = () => {
+    cancelAnimationFrame(raf); raf = 0;
+    if (AUDIO.ctx && AUDIO.unlocked && AUDIO.ctx.state === 'running') AUDIO.ctx.suspend();
+  };
+  const onShow = () => {
+    run();
+    if (AUDIO.ctx && AUDIO.unlocked) AUDIO.ctx.resume();
+  };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) onHide(); else onShow(); });
+  addEventListener('pagehide', onHide);
+  addEventListener('pageshow', onShow);
+  cv.addEventListener('pointerdown', () => { T = 0; kickAudio(); });  // first tap: unmute; every tap: restart
   let to; const re = () => { clearTimeout(to); to = setTimeout(() => { resize(); }, 150); };
   addEventListener('resize', re); addEventListener('orientationchange', re);
   document.addEventListener('gesturestart', e => e.preventDefault());
