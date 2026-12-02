@@ -33,8 +33,9 @@
   Fallback without WebGL2: Canvas2D fillText.
   Energy: 30 fps cap, DPR cap 2, no glow, rAF stops while the page is hidden.
 
-  Audio: original Web Audio synthesis timed to the 24 s loop. The original
-  recording is not embedded or copied, and its melody is not replayed (copyright).
+  Audio: Web Audio synthesis timed to the 24 s loop. Default (song=1): "Last Christmas" (Wham!) as a
+  music-box arrangement - composition used on the owner's stated licence, recording NOT embedded/sampled.
+  song=0: the earlier original ambient bed without any existing melody.
   iOS: AudioContext starts on the first tap; until then the page stays silent.
   Tap also restarts the loop (picture and sound). Hidden tabs suspend audio.
 
@@ -42,6 +43,7 @@
     cols=80    target columns (portrait phones ~70-90)      fps=30    frame cap
     dpr=2      max device-pixel ratio                        hud=0     hide the HUD
     speed=1    playback speed                                 gl=0      force Canvas2D
+    song=1     1 = Last Christmas music box (default), 0 = ambient only
     t0=0       start time inside the 24 s loop              safe=T,B  fake safe-area insets in px (test)
     render=1&w=&h=&dpr=   offscreen test mode: window.renderAt(t)
 */
@@ -51,7 +53,7 @@ const Q = new URLSearchParams(location.search);
 const num = (k, d) => { const v = parseFloat(Q.get(k)); return isFinite(v) ? v : d; };
 const RENDER = Q.get('render') === '1';
 const CFG = { cols: num('cols', 80), fps: num('fps', 30), dprMax: num('dpr', 2), speed: num('speed', 1),
-              hud: Q.get('hud') !== '0', t0: num('t0', 0), useGL: Q.get('gl') !== '0' };
+              hud: Q.get('hud') !== '0', t0: num('t0', 0), useGL: Q.get('gl') !== '0', song: num('song', 1) };
 
 const LOOP = 24.0, ASPECT = 2.0, CAM_D = 5.0, TILT = 0.13, GROUND = -0.56;
 const RAMP = '.:;!il1tjrcvxzunoeas8B%&$Q0#@';
@@ -617,7 +619,7 @@ function bassHit(ctx, dest, t, freq, peak, dur) {
   const c = ctx.createOscillator(); c.type = 'triangle'; c.frequency.value = freq * 3;
   c.connect(cg); c.start(t); c.stop(t + 0.08);
 }
-function scheduleScore(ctx) {
+function scheduleAmbient(ctx) {
   const sr = ctx.sampleRate, noise = makeNoiseBuf(ctx, 3.0), wave = softWave(ctx);
   const master = ctx.createGain(); master.gain.value = 0.90; master.connect(ctx.destination);
   // bus: music slightly darker than sparkle
@@ -797,6 +799,131 @@ function scheduleScore(ctx) {
   bell(ctx, air, 20.55, 622.3, 1.6, 0.07, 0.25);
 }
 
+
+// ---- "Last Christmas" (Wham!, George Michael) as a self-synthesised music-box arrangement.
+// Rights: the composition is protected; the owner stated he holds a licence (not verifiable here).
+// Nothing of the recording is embedded or sampled - every note below is synthesised in the browser.
+// Notes: chorus melody, D major, 107 BPM (original tempo), 4 lines x 2 bars. Pitches from public letter-note
+// transcriptions (thepianonotes.com / noobnotes.net, cross-checked with chords D-Bm-Em-A); the 8th-note rhythm is an
+// approximation (NOT verified against the recording: the track in the source video turned out to be a different song).
+const LC_BPM = 107, LC_T0 = 2.0, LC_EIGHTH = 60 / LC_BPM / 2;
+const NOTE = { D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+// melody lines: [midi, start (8th), length (8ths)]
+const LC_LINES = [
+  // Last Christ-mas I gave you my heart
+  [[81, 0, 3], [81, 3, 1], [79, 4, 2], [74, 6, 2], [81, 8, 2], [81, 10, 1], [83, 11, 1], [79, 12, 4]],
+  // But the very next day you gave it away
+  [[76, 0, 1], [76, 1, 1], [81, 2, 1], [81, 3, 1], [83, 4, 2], [79, 6, 2], [76, 8, 1], [78, 9, 1], [79, 10, 1], [78, 11, 1], [76, 12, 4]],
+  // This year to save me from tears
+  [[83, 0, 2], [81, 2, 2], [76, 4, 2], [83, 6, 2], [85, 8, 2], [83, 10, 2], [81, 12, 4]],
+  // I'll give it to someone special
+  [[79, 0, 2], [78, 2, 2], [79, 4, 2], [78, 6, 2], [78, 8, 1], [79, 9, 1], [78, 10, 2], [74, 12, 4]],
+];
+// chord per line: D, Bm, Em, A  (bass midi, triad midis)
+const LC_CHORDS = [[38, [50, 54, 57]], [35, [47, 50, 54]], [40, [52, 55, 59]], [33, [45, 49, 52]]];
+function scheduleLastChristmas(ctx) {
+  const noise = makeNoiseBuf(ctx, 3.0), wave = softWave(ctx);
+  const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -9; comp.knee.value = 8; comp.ratio.value = 4; comp.attack.value = 0.005; comp.release.value = 0.25;
+  comp.connect(ctx.destination);
+  const master = ctx.createGain(); master.gain.value = 2.4; master.connect(comp);
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 6500; lp.Q.value = 0.4; lp.connect(master);
+  const air = ctx.createGain(); air.gain.value = 1; air.connect(master);
+  // music-box voice: bright plucked comb, short decay, mild inharmonic top
+  const box = (t, freq, dur, peak, pan) => {
+    const out = connectPan(ctx, lp, pan || 0);
+    const g = envGain(ctx, out, t, 0.004, 0.0, dur, peak);
+    const parts = [[1, 1], [2, 0.42], [3, 0.2], [4.01, 0.12], [6.2, 0.05]];
+    parts.forEach(([m, a], i) => {
+      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq * m;
+      const gi = ctx.createGain();
+      gi.gain.setValueAtTime(a, Math.max(0, t));
+      gi.gain.exponentialRampToValueAtTime(0.0001 + a * 0.01, Math.max(0, t) + dur * (1 / (1 + i * 0.7)));
+      o.connect(gi); gi.connect(g); o.start(Math.max(0, t)); o.stop(Math.max(0, t) + dur + 0.05);
+    });
+  };
+  // ---- wind / snow air
+  {
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 700;
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 3000; bp.Q.value = 0.7;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, 0); g.gain.exponentialRampToValueAtTime(0.03, 0.6);
+    g.gain.setValueAtTime(0.035, 10); g.gain.linearRampToValueAtTime(0.05, 13.5);
+    g.gain.setValueAtTime(0.04, 19.5); g.gain.exponentialRampToValueAtTime(0.0001, 22.6);
+    startNoise(ctx, noise, hp, 0, 23); hp.connect(bp); bp.connect(g); g.connect(air);
+  }
+  // ---- opening: a few bell notes while the base rises and the helix winds (before the song starts)
+  [[0.25, 88], [0.62, 86], [0.98, 83], [1.35, 81]].forEach(([t, m], i) => box(t, mtof(m), 1.3, 0.05, -0.3 + i * 0.2));
+  [[1.5, 62], [1.9, 69]].forEach(([t, m]) => tone(ctx, lp, t, mtof(m - 12), 1.6, wave, 0.035, 0.3, 0));
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.2;
+    bp.frequency.setValueAtTime(700, 1.4); bp.frequency.exponentialRampToValueAtTime(3000, 3.4);
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, 1.4);
+    g.gain.exponentialRampToValueAtTime(0.045, 2.2); g.gain.exponentialRampToValueAtTime(0.0001, 3.7);
+    startNoise(ctx, noise, bp, 1.4, 2.4); bp.connect(g); g.connect(air);
+  }
+  // ---- the song: 4 lines x 2 bars from LC_T0, chords under it
+  LC_LINES.forEach((line, li) => {
+    const t0 = LC_T0 + li * 16 * LC_EIGHTH;
+    const [bassM, triad] = LC_CHORDS[li];
+    // bass + soft pad for this line
+    const lineDur = 16 * LC_EIGHTH;
+    tone(ctx, lp, t0, mtof(bassM), lineDur * 0.95, 'sine', 0.2, 0.03, 0);
+    tone(ctx, lp, t0 + 8 * LC_EIGHTH, mtof(bassM), lineDur * 0.5, 'sine', 0.12, 0.03, 0);
+    triad.forEach((m, i) => {
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.028, t0 + 0.5);
+      g.gain.setValueAtTime(0.026, t0 + lineDur - 0.5);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + lineDur + 0.15);
+      const out = connectPan(ctx, lp, [-0.3, 0.0, 0.3][i]); g.connect(out);
+      const o = ctx.createOscillator(); o.setPeriodicWave(wave); o.frequency.value = mtof(m);
+      o.connect(g); o.start(t0); o.stop(t0 + lineDur + 0.2);
+    });
+    // quiet quarter-note music-box arpeggio (triad up one octave)
+    for (let k = 0; k < 8; k++) {
+      const m = triad[[0, 1, 2, 1][k % 4]] + 12;
+      box(t0 + k * 2 * LC_EIGHTH, mtof(m + (k >= 4 ? 0 : 0)), 0.9, 0.032, (k % 2 ? 0.35 : -0.35));
+    }
+    // melody
+    line.forEach(([m, st, len], i) => {
+      const t = t0 + st * LC_EIGHTH, dur = Math.min(2.4, Math.max(0.5, len * LC_EIGHTH * 1.6));
+      box(t, mtof(m), dur, 0.15, 0.05 * ((i % 3) - 1));
+      box(t, mtof(m - 12), dur * 0.6, 0.04, 0);       // soft octave below for body
+    });
+  });
+  // final held tonic rings out, then a small D-major chord after the gap (like the old structure)
+  const tEnd = LC_T0 + 64 * LC_EIGHTH;                 // ~19.94 s
+  box(tEnd - 4 * LC_EIGHTH, mtof(86), 3.0, 0.03, 0);   // a high D shimmer over the last note
+  [[20.35, 50], [20.40, 57], [20.47, 62], [20.55, 66], [20.63, 74]].forEach(([t, m], i) => box(t, mtof(m), 2.4 - i * 0.2, 0.09, -0.3 + i * 0.15));
+  tone(ctx, lp, 20.35, mtof(38), 2.2, 'sine', 0.16, 0.02, 0);
+
+  // ---- accents tied to the picture (re-tuned to D major)
+  // wooden base rises / glass closes / first logs
+  [[1.05, 38], [4.25, 40]].forEach(([t, m]) => bassHit(ctx, lp, t, mtof(m - 12), 0.12, 0.8));
+  [3.05, 3.22, 3.38, 3.55, 3.72].forEach((t, i) => box(t, mtof([93, 90, 97, 88, 95][i] - 12 + 12), 1.4, 0.05, -0.45 + i * 0.2));
+  for (let k = 0; k < 9; k++) tone(ctx, lp, 4.25 + k * 0.30, 150 + k * 7, 0.16, 'triangle', 0.03, 0.005, k % 2 ? 0.2 : -0.2);
+  // lights on (10.2): shimmering D-major cluster on top
+  [10.20, 10.27, 10.35].forEach((t, i) => box(t, mtof([90, 93, 97][i]), 2.2, 0.07, -0.3 + i * 0.3));
+  // shake rattle (12.0-13.6, same 4.45 Hz as the picture) and glass clinks
+  {
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1800; bp.Q.value = 0.8;
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, 12.0);
+    for (let a = 0; a <= 1.6 + 1e-9; a += 0.02) g.gain.linearRampToValueAtTime(0.0001 + Math.abs(Math.sin(a * 28) * Math.exp(-a * 2.5) * 1.6) * 0.13, 12.0 + a);
+    g.gain.exponentialRampToValueAtTime(0.0001, 13.7);
+    startNoise(ctx, noise, bp, 12.0, 1.7); bp.connect(g); g.connect(air);
+  }
+  [12.11, 12.22, 12.34, 12.45, 12.56, 12.80, 13.05].forEach((t, i) => box(t, mtof(93 + (i * 5) % 12), 0.4, 0.05 - i * 0.004, i % 2 ? 0.5 : -0.5));
+  bassHit(ctx, lp, 12.05, 36.7, 0.16, 0.9);
+  // snow on the roof: sparse high D-pentatonic sparkles
+  const penta = [86, 88, 90, 93, 95, 98];
+  for (let k = 0; k < 12; k++) { const t = 13.2 + k * 0.33 + ((k * 37) % 7) * 0.02; if (t < 17.4) box(t, mtof(penta[(k * 5) % 6]), 0.7, 0.02, k % 2 ? 0.45 : -0.45); }
+  // letters L E T I T S N O W: soft chimes on the picture's 0.22 s grid (D major pentatonic, above the melody)
+  [0, 2, 4, 8, 10, 14, 16, 18, 20].forEach((k, i) => box(14.2 + k * 0.22, mtof([93, 95, 98, 93, 95, 98, 100, 98, 102][i]), 1.2, 0.035, -0.4 + (i / 8) * 0.8));
+}
+
+function scheduleScore(ctx) { if (CFG.song === 0) scheduleAmbient(ctx); else scheduleLastChristmas(ctx); }
+
 function audioBufferToWav(buf) {
   const nCh = buf.numberOfChannels, sr = buf.sampleRate, n = buf.length, dataLen = n * nCh * 2;
   const out = new ArrayBuffer(44 + dataLen), v = new DataView(out);
@@ -846,6 +973,7 @@ function kickAudio() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AUDIO.ctx) AUDIO.ctx = new AC();
   const p = AUDIO.ctx.resume(); // must be called inside the user gesture
+  try { const sb = AUDIO.ctx.createBuffer(1, 1, 22050), ss = AUDIO.ctx.createBufferSource(); ss.buffer = sb; ss.connect(AUDIO.ctx.destination); ss.start(0); } catch (e) {} // iOS unlock blip
   const go = () => {
     AUDIO.unlocked = true;
     hintText = 'tippen = neu starten';
@@ -897,7 +1025,12 @@ function start() {
   document.addEventListener('visibilitychange', () => { if (document.hidden) onHide(); else onShow(); });
   addEventListener('pagehide', onHide);
   addEventListener('pageshow', onShow);
-  cv.addEventListener('pointerdown', () => { T = 0; kickAudio(); });  // first tap: unmute; every tap: restart
+  // Tap = start over (picture + sound). The audio unlock must happen inside a gesture that browsers count as
+  // user activation: pointerup/touchend/click (pointerdown of a touch does NOT count in Chrome, iOS wants touchend/click).
+  let unlockTried = 0;
+  cv.addEventListener('pointerdown', () => { T = 0; if (AUDIO.unlocked) playFrom(0); });
+  const unlock = () => { if (AUDIO.unlocked) return; const n = performance.now(); if (n - unlockTried < 300) return; unlockTried = n; T = 0; kickAudio(); };
+  cv.addEventListener('pointerup', unlock); cv.addEventListener('touchend', unlock); cv.addEventListener('click', unlock);
   let to; const re = () => { clearTimeout(to); to = setTimeout(() => { resize(); }, 150); };
   addEventListener('resize', re); addEventListener('orientationchange', re);
   document.addEventListener('gesturestart', e => e.preventDefault());
