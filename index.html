@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>ASCII Schneekugel</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Schneekugel">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+  body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none; -webkit-tap-highlight-color: transparent; }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: #000; }
+  #safe { position: fixed; left: 0; top: 0; visibility: hidden; pointer-events: none;
+          padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="safe"></div>
+<script>
+/*
+  ASCII Schneekugel - self-contained web version (one file, no external resources).
+  Port of our own terminal script ascii_snowglobe.py (24 s seamless loop).
+  Visual idea: ASCII snow-globe reel by @dwcminh.ascii. No code or artwork of his was used;
+  everything here is written from scratch, only the idea/style is credited.
+
+  Rendering: scene math runs on the CPU into a small grid (rgb + char code per cell),
+  one WebGL2 draw call turns that grid into glyphs via a pre-rendered atlas.
+  Fallback without WebGL2: Canvas2D fillText.
+  Energy: 30 fps cap, DPR cap 2, no glow, rAF stops while the page is hidden.
+
+  URL parameters (all optional):
+    cols=80    target columns (portrait phones ~70-90)      fps=30    frame cap
+    dpr=2      max device-pixel ratio                        hud=0     hide the HUD
+    speed=1    playback speed                                 gl=0      force Canvas2D
+    t0=0       start time inside the 24 s loop              safe=T,B  fake safe-area insets in px (test)
+    render=1&w=&h=&dpr=   offscreen test mode: window.renderAt(t)
+*/
+(() => {
+'use strict';
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(Q.get(k)); return isFinite(v) ? v : d; };
+const RENDER = Q.get('render') === '1';
+const CFG = { cols: num('cols', 80), fps: num('fps', 30), dprMax: num('dpr', 2), speed: num('speed', 1),
+              hud: Q.get('hud') !== '0', t0: num('t0', 0), useGL: Q.get('gl') !== '0' };
+
+const LOOP = 24.0, ASPECT = 2.0, CAM_D = 5.0, TILT = 0.13, GROUND = -0.56;
+const RAMP = '.:;!il1tjrcvxzunoeas8B%&$Q0#@';
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const ease = (t, t0, t1) => smooth((t - t0) / (t1 - t0));
+const mod = (a, n) => ((a % n) + n) % n;
+const trunc = Math.trunc;
+function rng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const cc = s => s.charCodeAt(0);
+const SPECIAL = { '\u2022': 127, '\u00b0': 128 };            // bullet, degree sign live in extra atlas slots
+const code = s => SPECIAL[s] || s.charCodeAt(0);
+
+const K_PLAIN = 0, K_WINDOW = 1, K_ROOF = 2, K_BULB = 3, K_TREE = 4, K_CORNER = 5;
+const G_WALL = 0, G_ROOF = 1, G_CHIM = 2, G_TREE = 3, G_SNOWMAN = 4, G_BULBS = 5;
+const BULB = [[255, 60, 50], [60, 220, 90], [70, 130, 255], [255, 200, 40], [255, 120, 220]];
+
+// ---------------------------------------------------------------- scene points
+class Scene {
+  constructor(step, rnd) {
+    this.step = step; this.rnd = rnd; this.P = [];
+    this.build();
+    const n = this.P.length;
+    this.n = n;
+    this.x = new Float32Array(n); this.y = new Float32Array(n); this.z = new Float32Array(n);
+    this.nx = new Float32Array(n); this.ny = new Float32Array(n); this.nz = new Float32Array(n);
+    this.ch = new Uint8Array(n); this.r = new Float32Array(n); this.g = new Float32Array(n); this.b = new Float32Array(n);
+    this.kind = new Uint8Array(n); this.h = new Float32Array(n); this.grp = new Uint8Array(n);
+    this.P.forEach((p, i) => {
+      this.x[i] = p[0]; this.y[i] = p[1]; this.z[i] = p[2]; this.nx[i] = p[3]; this.ny[i] = p[4]; this.nz[i] = p[5];
+      this.ch[i] = p[6]; this.r[i] = p[7]; this.g[i] = p[8]; this.b[i] = p[9]; this.kind[i] = p[10]; this.h[i] = p[11]; this.grp[i] = p[12];
+    });
+    this.P = null;
+  }
+  add(x, y, z, n, ch, rgb, kind = K_PLAIN, group = G_WALL) {
+    this.P.push([x, y, z, n[0], n[1], n[2], code(ch), rgb[0], rgb[1], rgb[2], kind, this.rnd(), group]);
+  }
+  frange(a, b) {
+    const n = Math.max(1, trunc(Math.abs(b - a) / this.step + 0.5));
+    const o = []; for (let i = 0; i < n; i++) o.push(a + (b - a) * (i + 0.5) / n); return o;
+  }
+  pick(s) { return s[Math.floor(this.rnd() * s.length)]; }
+  build() {
+    const hx = 0.62, hz = 0.36, y0 = GROUND, wall = 0.46, y1 = y0 + wall, logh = 0.06;
+    const logDark = [175, 112, 55], logLit = [230, 165, 90], endCol = [245, 200, 120];
+    const wallGlyph = (v, along, half) => {
+      const k = trunc(v / logh), f = v / logh - k;
+      if (Math.abs(along) > half - 0.055) return ['@', endCol, K_CORNER];
+      return [(f > 0.15 && f < 0.85) ? '=' : '-', (k % 2) ? logLit : logDark, K_PLAIN];
+    };
+    const frontFeature = (x, v) => {
+      for (const wx of [-0.29, 0.29]) {
+        if (Math.abs(x - wx) < 0.11 && v > 0.11 && v < 0.27) {
+          if (Math.abs(x - wx) > 0.085 || v < 0.13 || v > 0.25) return [Math.abs(x - wx) > 0.085 ? '|' : '-', [200, 150, 90], K_PLAIN];
+          if (Math.abs(x - wx) < 0.012) return ['|', [200, 150, 90], K_PLAIN];
+          return ['#', [70, 90, 170], K_WINDOW];
+        }
+      }
+      if (Math.abs(x) < 0.075 && v < 0.29) {
+        if (Math.abs(x) > 0.06 || v > 0.27) return [Math.abs(x) > 0.06 ? '|' : '_', [210, 160, 90], K_PLAIN];
+        if (v > 0.17 && v < 0.24 && Math.abs(x) < 0.04) return [this.pick('%&x'), [60, 190, 80], K_PLAIN];
+        return ['|', [150, 90, 45], K_PLAIN];
+      }
+      return null;
+    };
+    for (const sz of [1, -1]) for (const x of this.frange(-hx, hx)) for (const v of this.frange(0, wall)) {
+      let g = sz === 1 ? frontFeature(x, v) : null;
+      if (g === null && sz === -1 && Math.abs(x) < 0.1 && v > 0.11 && v < 0.25) g = ['#', [70, 90, 170], K_WINDOW];
+      if (g === null) g = wallGlyph(v, x, hx);
+      this.add(x, y0 + v, sz * hz, [0, 0, sz], g[0], g[1], g[2], G_WALL);
+    }
+    for (const sx of [1, -1]) for (const z of this.frange(-hz, hz)) for (const v of this.frange(0, wall)) {
+      let g;
+      if (Math.abs(z) < 0.09 && v > 0.11 && v < 0.25)
+        g = (Math.abs(z) < 0.07 && v > 0.13 && v < 0.23) ? ['#', [70, 90, 170], K_WINDOW] : ['|', [200, 150, 90], K_PLAIN];
+      else g = wallGlyph(v, z, hz);
+      this.add(sx * hx, y0 + v, z, [sx, 0, 0], g[0], g[1], g[2], G_WALL);
+    }
+    for (const sx of [1, -1]) for (const sz of [1, -1]) for (const v of this.frange(0, wall)) for (const d of [0.02, 0.05])
+      this.add(sx * (hx + d), y0 + v, sz * (hz + d), [sx * .7, 0, sz * .7], '@', endCol, K_CORNER, G_WALL);
+    // gable roof
+    const ox = 0.08, oz = 0.10, ridge = y1 + 0.26, rz = hz + oz;
+    const slopeLen = Math.hypot(rz, ridge - y1 + 0.02), nyr = rz / slopeLen, nzr = (ridge - y1 + 0.02) / slopeLen;
+    for (const sz of [1, -1]) for (const x of this.frange(-hx - ox, hx + ox)) for (const s of this.frange(0, 1)) {
+      const z = sz * rz * (1 - s), y = y1 - 0.02 + (ridge - y1 + 0.02) * s;
+      const ch = (s < 0.08 && sz === 1) ? '_' : (Math.abs(x) > hx + ox - 0.03 ? '/' : '^');
+      this.add(x, y, z, [0, nyr, sz * nzr], ch, [150, 55, 45], K_ROOF, G_ROOF);
+    }
+    for (const sx of [1, -1]) for (const z of this.frange(-hz, hz)) {
+      const top = y1 + (ridge - y1) * (1 - Math.abs(z) / rz);
+      for (const y of this.frange(y1, top)) { const g = wallGlyph(y - y0, z, hz); this.add(sx * hx, y, z, [sx, 0, 0], '=', g[1], K_PLAIN, G_ROOF); }
+    }
+    // chimney
+    const cx = 0.26, cz = -0.08, cw = 0.06;
+    for (const y of this.frange(ridge - 0.12, ridge + 0.14)) for (const a of this.frange(-cw, cw)) {
+      const c = (trunc((y - ridge) / 0.05) % 2) ? [150, 150, 160] : [110, 110, 125];
+      for (const [px, pz, n] of [[cx + a, cz + cw, [0, 0, 1]], [cx + a, cz - cw, [0, 0, -1]], [cx + cw, cz + a, [1, 0, 0]], [cx - cw, cz + a, [-1, 0, 0]]])
+        this.add(px, y, pz, n, '#', c, K_PLAIN, G_CHIM);
+    }
+    // string lights
+    for (const sz of [1, -1]) this.frange(-hx - 0.05, hx + 0.05).forEach((x, i) => {
+      if (i % 2 === 0) { const sag = 0.025 * Math.abs(Math.sin(x * 9)); this.add(x, y1 - 0.035 - sag, sz * (hz + 0.06), [0, 0, sz], 'o', BULB[(i >> 1) % 5], K_BULB, G_BULBS); }
+    });
+    // pines
+    for (const [tx, tz] of [[-0.75, 0.10], [0.75, 0.10]]) {
+      const h = 0.62, r0 = 0.19;
+      for (const y of this.frange(0, h)) {
+        const tier = (y / 0.1) % 1.0, rad = r0 * (1 - y / h) * (0.75 + 0.35 * tier);
+        const nAround = Math.max(4, trunc(2 * Math.PI * rad / this.step));
+        for (let k = 0; k < nAround; k++) {
+          const a = 2 * Math.PI * (k + 0.5 * (trunc(y / this.step) % 2)) / nAround, nx = Math.cos(a), nz = Math.sin(a);
+          const g = 0.55 + 0.45 * this.rnd();
+          this.add(tx + rad * nx, GROUND + 0.04 + y, tz + rad * nz, [nx, 0.45, nz], this.pick('%#x&*v'), [50 * g, 185 * g, 75 * g], K_TREE, G_TREE);
+        }
+      }
+      for (const y of this.frange(0, 0.05)) this.add(tx, GROUND + y, tz + 0.02, [0, 0, 1], '|', [110, 70, 40], K_PLAIN, G_TREE);
+    }
+    // snowman
+    const sx0 = -0.20, sz0 = 0.55; let yb = GROUND;
+    for (const [r, ch] of [[0.08, '@'], [0.062, '0'], [0.046, 'o']]) {
+      const yc = yb + r, nLat = Math.max(3, trunc(Math.PI * r / this.step) + 1);
+      for (let i = 0; i < nLat; i++) {
+        const th = Math.PI * (i + 0.5) / nLat, nLon = Math.max(4, trunc(2 * Math.PI * r * Math.sin(th) / this.step) + 1);
+        for (let j = 0; j < nLon; j++) {
+          const ph = 2 * Math.PI * j / nLon, nx = Math.sin(th) * Math.cos(ph), ny = Math.cos(th), nz = Math.sin(th) * Math.sin(ph);
+          this.add(sx0 + r * nx, yc + r * ny, sz0 + r * nz, [nx, ny, nz], ch, [235, 240, 250], K_PLAIN, G_SNOWMAN);
+        }
+      }
+      yb += 2 * r * 0.85;
+    }
+    const head = yb - 0.046 * 0.85;
+    this.add(sx0, head, sz0 + 0.055, [0, 0, 1], '>', [255, 140, 30], K_PLAIN, G_SNOWMAN);
+    for (const a of [-0.02, 0.02]) this.add(sx0 + a, head + 0.015, sz0 + 0.05, [0, 0, 1], '.', [20, 20, 20], K_PLAIN, G_SNOWMAN);
+    for (const a of this.frange(-0.05, 0.05)) {
+      this.add(sx0 + a, head - 0.04, sz0 + 0.05, [0, 0, 1], '=', [220, 40, 40], K_PLAIN, G_SNOWMAN);
+      this.add(sx0 + a, head + 0.05, sz0, [0, 1, 0.3], '_', [40, 40, 50], K_PLAIN, G_SNOWMAN);
+    }
+    for (const y of this.frange(head + 0.05, head + 0.11)) this.add(sx0, y, sz0 + 0.03, [0, 0, 1], '#', [40, 40, 50], K_PLAIN, G_SNOWMAN);
+  }
+}
+
+// ---------------------------------------------------------------- renderer state
+let W = 0, H = 0, cw = 0, ch = 0, cols = 0, rows = 0, offX = 0, offY = 0, DPR = 1;
+let grid, gridU8, zb, scene, S, SX, CX, CY, rowsB, rowsT;
+let stars, floorP, outflakes, flakes, staticPts, glassPts;
+let hintText = 'tippen = neu starten';
+
+const BASE_PROF = [[-0.84, 0.58], [-0.88, 0.66], [-0.93, 0.70], [-1.00, 0.69], [-1.04, 0.71], [-1.17, 0.74], [-1.28, 0.78], [-1.34, 0.76]];
+function baseRadius(y) {
+  for (let i = 0; i + 1 < BASE_PROF.length; i++) {
+    const [ya, ra] = BASE_PROF[i], [yb, rb] = BASE_PROF[i + 1];
+    if (yb <= y && y <= ya) return ra + (rb - ra) * (ya - y) / (ya - yb);
+  }
+  return 0.7;
+}
+function project(x, y, z, yc, ys) {
+  const X = x * yc + z * ys, Z = -x * ys + z * yc, ce = Math.cos(TILT), se = Math.sin(TILT);
+  const Y = y * ce - Z * se, Z2 = y * se + Z * ce, f = CAM_D / (CAM_D - Z2);
+  return [CX + X * f * SX, CY - Y * f * S, Z2];
+}
+const L = [-0.45, 0.55, 0.70];
+
+function layout(cellsHint) {
+  const rnd = rng(7);
+  // usable area (rows between the safe-area insets)
+  const availRows = rowsB - rowsT;
+  S = Math.max(4, Math.min((availRows - 7) / 2.80, (cols - 2) / (2.08 * ASPECT)));
+  SX = S * ASPECT; CX = cols / 2;
+  const extra = Math.max(0, availRows - 7 - 2.80 * S);
+  CY = rowsT + 1 + Math.floor(extra * 0.5) + 1.07 * S;
+  scene = new Scene(0.55 / S, rnd);
+  const N = cols * rows;
+  stars = [];
+  for (let i = 0; i < trunc(N * 0.035); i++) stars.push([Math.floor(rnd() * cols), Math.floor(rnd() * (rows - 3)), cc('.+.*.\''[Math.floor(rnd() * 6)]), rnd() * 6.28, 0.3 + rnd()]);
+  floorP = [];
+  const horizon = trunc(CY + 0.15 * S);
+  for (let r = horizon; r < rowsB - 3; r++) {
+    const dens = 0.10 + 0.35 * (r - horizon) / Math.max(1, rowsB - 3 - horizon);
+    for (let c = 0; c < cols; c++) if (rnd() < dens) floorP.push([c, r, cc('.-:.\''[Math.floor(rnd() * 5)]), 25 + 35 * rnd()]);
+  }
+  outflakes = [];
+  for (let i = 0; i < trunc(cols * 0.6); i++) outflakes.push([Math.floor(rnd() * cols), rnd() * rows, 1.5 + rnd() * 3, rnd() * 6.28]);
+  flakes = [];
+  for (let i = 0; i < trunc(80 + S * 12); i++) {
+    const a = rnd() * 6.28, rr = Math.sqrt(rnd()) * 0.9;
+    flakes.push([rr * Math.cos(a), rr * Math.sin(a), rnd(), 0.05 + 0.08 * rnd(), rnd() * 6.28]);
+  }
+  staticPts = buildStatic(); glassPts = buildGlass();
+}
+
+function buildStatic() {
+  const rnd = rng(8), step = 0.5 / S, out = []; // [c, r, z, code, r,g,b, yw, grp]
+  let y = -0.86;
+  while (y > -1.34) {
+    const r = baseRadius(y), nAround = trunc(2 * Math.PI * r / step), band = (y > -1.06 && y < -1.00) || y < -1.295;
+    for (let k = 0; k < nAround; k++) {
+      const a = 2 * Math.PI * k / nAround, x = r * Math.cos(a), z = r * Math.sin(a), nx = Math.cos(a), nz = Math.sin(a);
+      const [px, py, pz] = project(x, y, z, 1, 0);
+      if (nz < -0.2) continue;
+      const lam = clamp(nx * L[0] + nz * L[2] + 0.2);
+      let chc, g, col;
+      if (band) { chc = cc('=%&#=_'[Math.floor(rnd() * 6)]); g = 0.5 + 0.7 * lam; col = [255 * g, 190 * g, 60 * g]; }
+      else {
+        const i = trunc(lam * (RAMP.length - 1) + (Math.floor(rnd() * 7) - 3));
+        chc = cc(RAMP[Math.max(0, Math.min(RAMP.length - 1, i))]); g = 0.22 + 0.62 * lam; col = [150 * g, 72 * g, 34 * g];
+      }
+      out.push([trunc(px), trunc(py), pz, chc, col[0], col[1], col[2], y, 0]);
+    }
+    y -= step * 0.9;
+  }
+  const R = Math.sqrt(1 - GROUND * GROUND);
+  for (let rr = step; rr < R; rr += step) {
+    const nAround = trunc(2 * Math.PI * rr / step);
+    for (let k = 0; k < nAround; k++) {
+      const a = 2 * Math.PI * k / nAround, [px, py, pz] = project(rr * Math.cos(a), GROUND, rr * Math.sin(a), 1, 0);
+      const g = 170 + 80 * rnd();
+      out.push([trunc(px), trunc(py), pz - 0.05, cc('.::.\''[Math.floor(rnd() * 5)]), g * .78, g * .86, g, GROUND, 1]);
+    }
+  }
+  for (y = GROUND; y > -0.93; y -= step * 0.6) {
+    const r = Math.sqrt(Math.max(0, 1 - y * y)) * 0.995, nAround = trunc(2 * Math.PI * r / step);
+    for (let k = 0; k < nAround; k++) {
+      const a = 2 * Math.PI * k / nAround, x = r * Math.cos(a), z = r * Math.sin(a);
+      if (z < 0) continue;
+      const [px, py, pz] = project(x, y, z, 1, 0), g = 120 + 110 * rnd() * (0.4 + 0.6 * z);
+      out.push([trunc(px), trunc(py), pz, cc('.::-:\''[Math.floor(rnd() * 6)]), g * .72, g * .82, g * 1.1, y, 1]);
+    }
+  }
+  return out;
+}
+function buildGlass() {
+  const Rs = CAM_D / Math.sqrt(CAM_D * CAM_D - 1), n = trunc(2 * Math.PI * SX * Rs * 4), cells = [];
+  for (let k = 0; k < n; k++) {
+    const a = 2 * Math.PI * k / n, c = Math.round(CX + Math.cos(a) * Rs * SX), r = Math.round(CY - Math.sin(a) * Rs * S);
+    const l = cells[cells.length - 1];
+    if (!l || l[0] !== c || l[1] !== r) cells.push([c, r, Math.sin(a), Math.cos(a)]);
+  }
+  const out = [], m = cells.length;
+  cells.forEach(([c, r, sa, ca], k) => {
+    const nr = cells[(k + 1) % m][1];
+    let chr;
+    if (Math.abs(ca) > 0.9) chr = '|';
+    else if (nr !== r) chr = (sa * ca < 0) ? '/' : '\\';
+    else chr = sa > 0 ? '-' : '_';
+    out.push([c, r, cc(chr), sa]);
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------- one frame
+let FADE = 1, YAW = 0, LIT = false;
+const HOT = [255, 255, 235];
+function put(c, r, z, chc, R, G, B) {
+  if (c < 0 || c >= cols || r < 0 || r >= rows) return;
+  const i = r * cols + c;
+  if (z >= zb[i]) { zb[i] = z; const j = i << 2; grid[j] = R > 255 ? 255 : R; grid[j + 1] = G > 255 ? 255 : G; grid[j + 2] = B > 255 ? 255 : B; grid[j + 3] = chc; }
+}
+function text(r, c0, str, R, G, B) { for (let k = 0; k < str.length; k++) put(c0 + k, r, 99, code(str[k]), R, G, B); }
+
+function frame(t) {
+  grid.fill(0); zb.fill(-1e9);
+  FADE = (1 - ease(t, 21.0, 23.4)) * (ease(t, 0, 0.4) * 0.999 + 0.001);
+  let ox = 0;
+  if (t > 12.0 && t < 13.6) { const a = t - 12.0; ox = Math.sin(a * 28) * Math.exp(-a * 2.5) * 1.6; }
+
+  for (const [c, r, chc, ph, sp] of stars) {
+    const tw = 0.5 + 0.5 * Math.sin(t * 2.3 * sp + ph);
+    if (tw > 0.25) { const g = 70 + 150 * tw; put(c, r, -50, chc, g, g, g * 1.05); }
+  }
+  for (const [c, r, chc, g] of floorP) put(c, r, -50, chc, g * .8, g * .85, g);
+  for (const [c, y0, sp, ph] of outflakes) {
+    const r = trunc((y0 + t * sp) % rows), c2 = mod(trunc(c + Math.sin(t * 0.7 + ph) * 1.5), cols);
+    put(c2, r, -40, sp < 3 ? 46 : 42, 200, 205, 215);
+  }
+  const baseRev = -1.34 + 0.55 * ease(t, 0.9, 1.9), groundOn = ease(t, 3.1, 4.0);
+  if (t < 1.6) {
+    const yy = -0.2 - 0.66 * ease(t, 0.2, 1.3), n = trunc(2 * Math.PI * 0.6 * SX);
+    const al = ease(t, 0.15, 0.5) * (1 - ease(t, 1.3, 1.6));
+    for (let k = 0; k < n; k++) {
+      const a = 2 * Math.PI * k / n, [px, py, pz] = project(0.6 * Math.cos(a), yy, 0.6 * Math.sin(a), 1, 0), g = 200 * al;
+      if (g > 10) put(trunc(px + ox), trunc(py), pz, Math.abs(Math.sin(a)) > 0.3 ? 45 : 61, g, g, g * 1.1);
+    }
+  }
+  for (let i = 0; i < staticPts.length; i++) {
+    const p = staticPts[i];
+    let R = p[4], G = p[5], B = p[6];
+    if (p[8] === 0) {
+      if (p[7] > baseRev) continue;
+      if (baseRev - p[7] < 0.05 && baseRev < -0.87) { R = HOT[0]; G = HOT[1]; B = HOT[2]; }
+    } else if (((p[0] * 7 + p[1] * 13) % 97) / 97.0 > groundOn) continue;
+    put(trunc(p[0] + ox), p[1], p[2], p[3], R, G, B);
+  }
+  if (t > 1.4 && t < 3.7) {            // golden helix strand
+    const head = ease(t, 1.4, 2.6), tailFade = 1 - ease(t, 3.0, 3.7), n = trunc(900 * S / 20);
+    for (let k = 0; k < n; k++) {
+      const u = k / n; if (u > head) break;
+      const y = -0.9 + 1.85 * u, rr = Math.sqrt(Math.max(0, 1 - y * y)), a = 2 * Math.PI * 4.5 * u + t * 2.2;
+      const [px, py, pz] = project(rr * Math.cos(a), y, rr * Math.sin(a), 1, 0), z = rr * Math.sin(a);
+      const g = (0.35 + 0.65 * (z + 1) / 2) * tailFade, hot = head - u < 0.03;
+      for (let dr = 0; dr < (z > 0 ? 2 : 1); dr++)
+        put(trunc(px + ox), trunc(py) + dr, pz + (z > 0 ? 0 : -3), z > 0 ? 61 : 45, hot ? 255 : 255 * g, hot ? 255 : 185 * g, hot ? 235 : 60 * g);
+    }
+    if (t > 2.6 && t < 3.4) {
+      const c0 = trunc(CX + ox), r0 = trunc(CY - 1.02 * S), ln = trunc(5 * Math.sin(Math.PI * (t - 2.6) / 0.8) * S / 10);
+      for (let d = 1; d <= ln; d++) for (const [dc, dr, chc] of [[d * 2, 0, 45], [-d * 2, 0, 45], [0, d * 2, 124], [0, -d * 2, 124], [0, d * 2 - 1, 124], [0, 1 - d * 2, 124]])
+        put(c0 + dc, r0 + dr, 5, chc, 255, 240, 200);
+      put(c0, r0, 5, 42, 255, 255, 255);
+    }
+  }
+  const glass = ease(t, 3.0, 3.8);
+  if (glass > 0) {
+    for (const [c, r, chc, sa] of glassPts) { const g = glass * (sa > -0.55 ? 190 : 150); put(trunc(c + ox), r, 2, chc, g * .75, g * .9, g * 1.15); }
+    for (let k = 0; k < 6; k++) {
+      const a = 2.15 + k * 0.06;
+      put(trunc(CX + Math.cos(a) * 0.86 * SX + ox), trunc(CY - Math.sin(a) * 0.86 * S), 2, k % 2 ? 39 : 46, 120 * glass, 140 * glass, 170 * glass);
+    }
+  }
+
+  // cabin & co on the turntable
+  const yaw = t < 20.5 ? 2 * Math.PI * ease(t, 10.6, 18.6) : 0.0;
+  YAW = yaw;
+  const yc = Math.cos(yaw), ys = Math.sin(yaw), ce = Math.cos(TILT), se = Math.sin(TILT);
+  const grow = (t0, t1, a, b) => t < t0 ? -9.0 : a + (b - a) * ease(t, t0, t1);
+  const rev = [grow(4.2, 7.0, GROUND - 0.01, GROUND + 0.43), grow(7.0, 8.0, GROUND + 0.38, GROUND + 0.78), grow(8.0, 8.4, GROUND + 0.50, GROUND + 1.02),
+               grow(8.5, 9.4, GROUND, GROUND + 0.60), grow(9.4, 10.0, GROUND, GROUND + 0.40), t > 10.2 ? 9.9 : -9];
+  const lit = t > 10.2; LIT = lit;
+  const snow = ease(t, 13.0, 17.5), Lx = L[0], Ly = L[1], Lz = L[2];
+  const cxo = CX + ox, wallStep = 0.06, D = CAM_D, sc = scene;
+  for (let i = 0; i < sc.n; i++) {
+    const grp = sc.grp[i], th = rev[grp], y = sc.y[i];
+    if (y > th) continue;
+    if (grp === G_WALL && y > th - 0.06 && y > GROUND + trunc((th - GROUND) / wallStep) * wallStep) continue;
+    const nx = sc.nx[i], ny = sc.ny[i], nz = sc.nz[i];
+    const NZ = -nx * ys + nz * yc, NZ2 = ny * se + NZ * ce;
+    if (NZ2 < -0.1) continue;
+    const x = sc.x[i], z = sc.z[i], X = x * yc + z * ys, Z = -x * ys + z * yc, Y = y * ce - Z * se, Z2 = y * se + Z * ce, f = D / (D - Z2);
+    const c = trunc(cxo + X * f * SX), rr = trunc(CY - Y * f * S);
+    if (c < 0 || c >= cols || rr < 0 || rr >= rows) continue;
+    const idx = rr * cols + c;
+    if (Z2 < zb[idx]) continue;
+    const NX = nx * yc + nz * ys, NY = ny * ce - NZ * se;
+    let lam = NX * Lx + NY * Ly + NZ2 * Lz; if (lam < 0) lam = 0;
+    const k = 0.40 + 0.75 * lam, kind = sc.kind[i], h = sc.h[i];
+    let chc = sc.ch[i], R = sc.r[i] * k, G = sc.g[i] * k, B = sc.b[i] * k;
+    if (kind === K_WINDOW) { if (lit) { chc = 35; R = 255; G = 205; B = 90; } }
+    else if (kind === K_ROOF) {
+      if (h * 0.7 + 0.3 * (1 - (y - GROUND - 0.34) / 0.3) < snow) { chc = h < 0.5 ? 126 : 61; R = 215 * k + 30; G = 225 * k + 30; B = 240 * k + 15; }
+    } else if (kind === K_BULB) {
+      if (lit && Math.sin(t * 3.0 + h * 40) > -0.5) { R = sc.r[i]; G = sc.g[i]; B = sc.b[i]; } else { R = 60; G = 50; B = 45; }
+    } else if (kind === K_TREE) {
+      if (h < snow * 0.35 && NY > 0) { chc = 42; R = 230; G = 235; B = 245; }
+      else if (lit && h > 0.94) { chc = 111; const bc = BULB[trunc(h * 1000) % 5]; R = bc[0]; G = bc[1]; B = bc[2]; }
+    }
+    if (th - y < 0.04 && grp !== G_BULBS && th < 2) { R = HOT[0]; G = HOT[1]; B = HOT[2]; }
+    zb[idx] = Z2; const j = idx << 2;
+    grid[j] = R > 255 ? 255 : R; grid[j + 1] = G > 255 ? 255 : G; grid[j + 2] = B > 255 ? 255 : B; grid[j + 3] = chc;
+  }
+
+  if (t > 3.6) {                       // snow inside the globe
+    const shAge = t - 12.0;
+    for (const [fx, fz, ph, sp, wob] of flakes) {
+      let yy = 0.95 - ((ph + t * sp) % 1.0) * (0.95 - GROUND), xx = fx + 0.04 * Math.sin(t * 1.3 + wob), zz = fz;
+      if (shAge > 0 && shAge < 5) {
+        const e = Math.exp(-shAge * 0.8), a = wob + shAge * 3.0;
+        xx += 0.35 * e * Math.cos(a); zz += 0.35 * e * Math.sin(a);
+        yy = GROUND + (yy - GROUND) * (1 - 0.3 * e) + 0.3 * e * Math.abs(Math.sin(a));
+      }
+      if (xx * xx + yy * yy + zz * zz > 0.9) continue;
+      const [px, py, pz] = project(xx, yy, zz, 1, 0), gg = 170 + 80 * (zz + 1) / 2;
+      put(trunc(px + ox), trunc(py), pz + 0.02, zz > 0.3 ? 42 : (zz > -0.2 ? 39 : 46), gg, gg, gg * 1.05);
+    }
+  }
+  if (t > 14.2 && t < 20.2) {          // L E T  I T  S N O W (letter pitch widened for the narrow phone grid)
+    const txt = 'L E T   I T   S N O W', mul = Math.max(1, Math.floor(0.55 * cols / txt.length));
+    const r0 = Math.min(trunc(CY + 1.62 * S) + 1, rowsB - 5), c0 = trunc(CX - txt.length * mul / 2);
+    const shown = trunc((t - 14.2) / 0.22), out = ease(t, 19.6, 20.2);
+    for (let k = 0; k < txt.length; k++) {
+      if (txt[k] === ' ' || k > shown) continue;
+      if (((k * 37) % 11) / 11 < out) continue;
+      if (k === shown) put(c0 + k * mul, r0, 90, txt.charCodeAt(k), 255, 255, 230); else put(c0 + k * mul, r0, 90, txt.charCodeAt(k), 235, 60, 50);
+    }
+  }
+  if (CFG.hud) {
+    let letters = 0; for (let i = 3; i < grid.length; i += 4) if (grid[i]) letters++;
+    const ts = '\u2022 t ' + t.toFixed(2).padStart(5, '0') + 's';
+    for (let k = 0; k < ts.length; k++) put(cols - ts.length - 2 + k, rowsT, 99, code(ts[k]), k === 0 ? 110 : 150, k === 0 ? 200 : 160, k === 0 ? 240 : 180);
+    const deg = (yaw * 180 / Math.PI) % 360;
+    const line1 = 'rotation ' + deg.toFixed(2).padStart(6, '0') + '\u00b0   lights ' + (lit ? 58 : 0) + '   snowflakes ' + (t > 3.6 ? flakes.length : 0);
+    const lines = ['ascii snowglobe  -  ' + hintText, line1, 'letters ' + letters.toLocaleString('en-US')];
+    lines.forEach((s, i) => { const r = rowsB - 3 + i; for (let k = 0; k < Math.min(s.length, cols - 2); k++) put(1 + k, r, 99, code(s[k]), 100, 110, 132); });
+  }
+}
+
+// ---------------------------------------------------------------- GL / 2D output
+const cv = document.getElementById('c');
+let gl = null, ctx2 = null, prog, gridTex, atlasTex, atlasCv, U = {};
+const FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Courier New", monospace';
+const AT_W = 16, AT_H = 9;
+function buildAtlas() {
+  atlasCv = document.createElement('canvas'); atlasCv.width = cw * AT_W; atlasCv.height = ch * AT_H;
+  const x = atlasCv.getContext('2d');
+  x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.font = '700 ' + Math.round(ch * 0.80) + 'px ' + FONT;
+  for (let i = 33; i < 129; i++) {
+    const s = i === 127 ? '\u2022' : i === 128 ? '\u00b0' : String.fromCharCode(i);
+    x.fillText(s, (i % AT_W) * cw + cw / 2, Math.floor(i / AT_W) * ch + ch * 0.54);
+  }
+  if (gl) {
+    if (!atlasTex) atlasTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCv);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  }
+}
+function initGL() {
+  if (!CFG.useGL) return;
+  gl = cv.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, preserveDrawingBuffer: RENDER, powerPreference: 'low-power' });
+  if (!gl) return;
+  const VS = '#version 300 es\nin vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }';
+  const FS = `#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D uGrid, uAtlas; uniform vec2 uCell, uRes, uOff; uniform ivec2 uN; uniform float uFade;
+out vec4 o;
+void main(){
+  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y) - uOff;
+  vec2 q = p / uCell; ivec2 c = ivec2(floor(q)); vec2 f = fract(q);
+  if (c.x < 0 || c.y < 0 || c.x >= uN.x || c.y >= uN.y) { o = vec4(0.,0.,0.,1.); return; }
+  vec4 g = texelFetch(uGrid, c, 0);
+  float gi = floor(g.a * 255. + .5);
+  vec2 ac = vec2(mod(gi, 16.), floor(gi / 16.));
+  float m = texture(uAtlas, (ac + f) / vec2(16., 9.)).a;
+  o = vec4(g.rgb * m * uFade, 1.);
+}`;
+  const sh = (ty, s) => { const x = gl.createShader(ty); gl.shaderSource(x, s); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+  try {
+    prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link');
+  } catch (e) { gl = null; return; }
+  gl.useProgram(prog);
+  const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gridTex = gl.createTexture();
+  for (const n of ['uGrid', 'uAtlas', 'uCell', 'uRes', 'uOff', 'uN', 'uFade']) U[n] = gl.getUniformLocation(prog, n);
+  gl.uniform1i(U.uGrid, 0); gl.uniform1i(U.uAtlas, 1);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, gridTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  cv.addEventListener('webglcontextlost', e => e.preventDefault());
+  cv.addEventListener('webglcontextrestored', () => { location.reload(); });
+}
+function safeInsets() {
+  const q = Q.get('safe');
+  if (q) { const [a, b] = q.split(',').map(Number); return [a || 0, b || 0]; }
+  const cs = getComputedStyle(document.getElementById('safe'));
+  return [parseFloat(cs.paddingTop) || 0, parseFloat(cs.paddingBottom) || 0];
+}
+function resize() {
+  DPR = Math.min(RENDER ? num('dpr', 2) : (window.devicePixelRatio || 1), CFG.dprMax);
+  if (RENDER) { W = Math.round(num('w', 430) * DPR); H = Math.round(num('h', 932) * DPR); cv.style.width = num('w', 430) + 'px'; cv.style.height = num('h', 932) + 'px'; }
+  else { W = Math.round(cv.clientWidth * DPR); H = Math.round(cv.clientHeight * DPR); }
+  cv.width = W; cv.height = H;
+  cw = Math.max(3, Math.round(W / CFG.cols)); ch = cw * 2;
+  cols = Math.floor(W / cw); rows = Math.floor(H / ch);
+  offX = Math.floor((W - cols * cw) / 2); offY = Math.floor((H - rows * ch) / 2);
+  const [sT, sB] = safeInsets();
+  rowsT = Math.ceil(sT * DPR / ch); rowsB = rows - Math.ceil(sB * DPR / ch);
+  grid = new Uint8ClampedArray(cols * rows * 4); gridU8 = new Uint8Array(grid.buffer); zb = new Float32Array(cols * rows);
+  if (gl) gl.viewport(0, 0, W, H); else ctx2 = cv.getContext('2d', { alpha: false });
+  buildAtlas(); layout();
+}
+function present() {
+  if (gl) {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, gridU8);
+    gl.uniform2f(U.uCell, cw, ch); gl.uniform2f(U.uRes, W, H); gl.uniform2f(U.uOff, offX, offY); gl.uniform2i(U.uN, cols, rows); gl.uniform1f(U.uFade, clamp(FADE));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  } else {
+    const x = ctx2; x.fillStyle = '#000'; x.fillRect(0, 0, W, H);
+    x.font = '700 ' + Math.round(ch * 0.80) + 'px ' + FONT; x.textAlign = 'center'; x.textBaseline = 'middle';
+    const f = clamp(FADE); let last = '';
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const j = (r * cols + c) << 2, k = grid[j + 3]; if (!k) continue;
+      const s = 'rgb(' + ((grid[j] * f) | 0) + ',' + ((grid[j + 1] * f) | 0) + ',' + ((grid[j + 2] * f) | 0) + ')';
+      if (s !== last) { x.fillStyle = s; last = s; }
+      x.fillText(k === 127 ? '\u2022' : k === 128 ? '\u00b0' : String.fromCharCode(k), offX + c * cw + cw / 2, offY + r * ch + ch * 0.54);
+    }
+  }
+}
+function draw(t) { frame(t); present(); }
+
+// ---------------------------------------------------------------- runtime
+initGL();
+window.LOOP_SECONDS = LOOP;
+window.RENDER_MODE = gl ? 'webgl2' : 'canvas2d';
+function start() {
+  resize();
+  if (RENDER) { window.renderAt = t => { draw(mod(t, LOOP)); if (gl) gl.finish(); return true; }; window.timeFrame = t => { const s = performance.now(); frame(t); return performance.now() - s; };
+                window.GRID_INFO = () => ({ cols, rows, cw, ch, W, H, pts: scene.n, mode: window.RENDER_MODE, rowsT, rowsB }); window.READY = true; return; }
+  let raf = 0, last = -1e9, prev = 0, T = mod(CFG.t0, LOOP);
+  const minDt = 1000 / clamp(CFG.fps, 1, 120) - 0.6;
+  const tick = now => {
+    raf = requestAnimationFrame(tick);
+    if (now - last < minDt) return;
+    const dt = Math.min(0.25, Math.max(0, (now - (prev || now)) / 1000));
+    prev = now; last = now; T = mod(T + dt * CFG.speed, LOOP);
+    draw(T);
+  };
+  const run = () => { if (!raf) { prev = 0; raf = requestAnimationFrame(tick); } };
+  run();
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { cancelAnimationFrame(raf); raf = 0; } else run(); });
+  addEventListener('pagehide', () => { cancelAnimationFrame(raf); raf = 0; });
+  addEventListener('pageshow', run);
+  cv.addEventListener('pointerdown', () => { T = 0; });          // tap = start over from the empty base
+  let to; const re = () => { clearTimeout(to); to = setTimeout(() => { resize(); }, 150); };
+  addEventListener('resize', re); addEventListener('orientationchange', re);
+  document.addEventListener('gesturestart', e => e.preventDefault());
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+</script>
+</body>
+</html>
